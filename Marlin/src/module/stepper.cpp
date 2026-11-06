@@ -77,6 +77,11 @@ Stepper stepper; // Singleton
 #include "planner.h"
 #include "motion.h"
 
+#if PIN_EXISTS(TDC)
+  extern volatile bool tdc_seek_active;
+  extern volatile bool tdc_seek_hit;
+#endif
+
 #if ENABLED(FT_MOTION)
   #include "ft_motion.h"
 #endif
@@ -1896,6 +1901,45 @@ hal_timer_t Stepper::isr_events() {
 }
 
 void Stepper::isr() {
+
+  #if PIN_EXISTS(TDC)
+    // Sample the TDC switch at the step rate while a seek is running. Polling
+    // from the main loop can miss a narrow switch pulse at higher handwheel
+    // speeds even though M4001 sees the switch perfectly at standstill.
+    extern volatile int32_t tdc_seek_start_steps, tdc_seek_min_steps;
+    extern volatile bool tdc_gate_active, tdc_gate_hit, tdc_gate_failed, tdc_fault_latched;
+    if (tdc_seek_active) {
+      const int32_t moved = ABS(Stepper::position(E_AXIS) - tdc_seek_start_steps);
+      if (moved >= tdc_seek_min_steps && READ(TDC_PIN) == (TDC_ENDSTOP_INVERTING ? LOW : HIGH)) {
+        tdc_seek_hit = true;
+        tdc_seek_active = false;
+        abort_current_block = true; // Stop the seek at the first TDC pulse
+      }
+    }
+
+    // Continuous mode: end the E-only wait block at TDC, but keep E moving into
+    // the gated XY+E block that is already queued behind it.
+    if (tdc_gate_active && planner.movesplanned() > 1 && READ(TDC_PIN) == (TDC_ENDSTOP_INVERTING ? LOW : HIGH)) {
+      tdc_gate_hit = true;
+      tdc_gate_active = false;
+      abort_current_block = true;
+    }
+
+    // The gated block may only run after the switch was seen. If the wait ran
+    // out without a hit, refuse it and latch a fault instead of moving XY.
+    if (current_block && current_block->is_tdc_gated() && !tdc_gate_hit) {
+      if (tdc_gate_active && READ(TDC_PIN) == (TDC_ENDSTOP_INVERTING ? LOW : HIGH)) {
+        tdc_gate_hit = true;
+        tdc_gate_active = false;
+      }
+      else {
+        tdc_gate_active = false;
+        tdc_gate_failed = true;
+        tdc_fault_latched = true;
+        abort_current_block = true;
+      }
+    }
+  #endif
 
   // Program timer compare for the maximum period, so it does NOT
   // flag an interrupt while this ISR is running - So changes from small

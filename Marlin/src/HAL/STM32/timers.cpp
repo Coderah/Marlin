@@ -92,12 +92,13 @@
 #define _TIMER_DEV(X) __TIMER_DEV(X)
 #define STEP_TIMER_DEV _TIMER_DEV(STEP_TIMER)
 #define TEMP_TIMER_DEV _TIMER_DEV(TEMP_TIMER)
+#define E_TIMER_DEV TIM7
 
 // --------------------------------------------------------------------------
 // Local defines
 // --------------------------------------------------------------------------
 
-#define NUM_HARDWARE_TIMERS 2
+#define NUM_HARDWARE_TIMERS 3
 
 // --------------------------------------------------------------------------
 // Private Variables
@@ -144,6 +145,11 @@ void HAL_timer_start(const uint8_t timer_num, const uint32_t frequency) {
         // The prescale factor is computed automatically for HERTZ_FORMAT
         timer_instance[timer_num]->setOverflow(frequency, HERTZ_FORMAT);
         break;
+      case MF_TIMER_E: // CONTINUOUS NEEDLE OVERLAY
+        timer_instance[timer_num] = new HardwareTimer(E_TIMER_DEV);
+        timer_instance[timer_num]->setPrescaleFactor(84);           // 84 MHz / 84 = 1 MHz, 1 tick = 1 us
+        timer_instance[timer_num]->setOverflow(1000, TICK_FORMAT);
+        break;
     }
 
     // Disable preload. Leaving it default-enabled can cause the timer to stop if it happens
@@ -165,6 +171,9 @@ void HAL_timer_start(const uint8_t timer_num, const uint32_t frequency) {
       case MF_TIMER_TEMP:
         timer_instance[timer_num]->setInterruptPriority(TEMP_TIMER_IRQ_PRIO, 0);
         break;
+      case MF_TIMER_E:
+        timer_instance[timer_num]->setInterruptPriority(STEP_TIMER_IRQ_PRIO, 0);
+        break;
     }
   }
 }
@@ -177,6 +186,9 @@ void HAL_timer_enable_interrupt(const uint8_t timer_num) {
         break;
       case MF_TIMER_TEMP:
         timer_instance[timer_num]->attachInterrupt(Temp_Handler);
+        break;
+      case MF_TIMER_E:
+        timer_instance[timer_num]->attachInterrupt(E_Handler);
         break;
     }
   }

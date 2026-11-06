@@ -809,6 +809,55 @@ void Marlin::idle(const bool no_stepper_sleep/*=false*/) {
     CodeProfiler idle_profiler;
   #endif
 
+  #if PIN_EXISTS(TDC)
+    // Continuous-mode safety: the ISR refused a TDC-gated move because the
+    // switch was not seen. Report it once and drop the remaining queue.
+    extern volatile bool tdc_gate_failed;
+    extern bool tdc_gate_reported;
+    if (tdc_gate_failed && !tdc_gate_reported) {
+      tdc_gate_reported = true;
+      SERIAL_ECHOLNPGM("TDC:0");
+      SERIAL_ECHOLNPGM("TDC_FAULT:1");
+      planner.quick_stop();
+    }
+
+    // Continuous stitch gate: one XY block per TDC edge.
+    extern volatile bool stitch_gate_active, stitch_last_tdc, stitch_e_active;
+    extern volatile uint16_t stitch_allow_xy, stitch_stitches, stitch_xy_done;
+    extern volatile uint32_t stitch_rev_ms, stitch_last_edge_ms;
+    if (stitch_gate_active) {
+      const bool tdc = READ(TDC_PIN) == (TDC_ENDSTOP_INVERTING ? LOW : HIGH);
+      if (tdc && !stitch_last_tdc && stitch_xy_done < stitch_stitches) {
+        ++stitch_allow_xy;
+        ++stitch_xy_done;
+        stitch_last_edge_ms = millis();
+        stepper.wake_up();
+      }
+      stitch_last_tdc = tdc;
+
+      if (stitch_xy_done < stitch_stitches && millis() - stitch_last_edge_ms > stitch_rev_ms * 2 + 500) {
+        stitch_gate_active = false;
+        stitch_e_active = false;
+        extern volatile bool tdc_gate_failed;
+        tdc_gate_failed = true;
+      }
+    }
+
+    // Independent E overlay finished. Report it once and sync the logical E.
+    extern volatile bool stitch_e_done;
+    extern bool stitch_e_reported;
+    extern volatile float stitch_e_total_units;
+    if (stitch_e_done && !stitch_e_reported) {
+      stitch_e_reported = true;
+      stitch_gate_active = false;
+      SERIAL_ECHOPGM("STITCH:DONE E:");
+      SERIAL_ECHO(stitch_xy_done);
+      SERIAL_ECHOPGM("/");
+      SERIAL_ECHOLN(stitch_stitches);
+      motion.set_and_sync_e(motion.position.e + stitch_e_total_units);
+    }
+  #endif
+
   #if ENABLED(MARLIN_DEV_MODE)
     static uint16_t idle_depth = 0;
     if (++idle_depth > 5) SERIAL_ECHOLNPGM("Marlin::idle() call depth: ", idle_depth);

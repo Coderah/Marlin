@@ -1076,6 +1076,16 @@ private:
 
   static void M400();
 
+  // QIDI X-Pro CNC needle-phase helpers
+  static void M4000();  // Wait for the TDC switch
+  static void M4001();  // Report the TDC switch state
+  static void M4002();  // Seek TDC with one continuous E move
+  static void M4003();  // Clear (or report) the TDC fault latch
+  static void M4004();  // Arm a TDC-gated move for continuous stitching
+  static void M4005();  // Start the independent E overlay
+  static void M4006();  // Stop the independent E overlay
+  static void M4007();  // Report the independent E overlay state
+
   #if HAS_BED_PROBE
     static void M401();
     static void M401_report(const bool forReplay=true);

@@ -743,6 +743,16 @@ block_t* Planner::get_current_block() {
   // If there are any moves queued ...
   if (nr_moves) {
 
+    #if PIN_EXISTS(TDC)
+      // Continuous stitch gate: only release one XY block per TDC edge.
+      extern volatile bool stitch_gate_active;
+      extern volatile uint16_t stitch_allow_xy;
+      if (stitch_gate_active) {
+        if (!stitch_allow_xy) return nullptr;
+        --stitch_allow_xy;
+      }
+    #endif
+
     // If there is still delay of delivery of blocks running, decrement it
     if (delay_before_delivering) {
       --delay_before_delivering;
@@ -1886,6 +1896,13 @@ bool Planner::_populate_block(
 
   // Clear all flags, including the "busy" bit
   block->flag.clear();
+
+  #if PIN_EXISTS(TDC)
+    // The move queued right after M4004 is the TDC-gated XY+E block.
+    extern bool tdc_gate_pending;
+    block->flag.tdc_gated = tdc_gate_pending;
+    tdc_gate_pending = false;
+  #endif
 
   // Set direction bits for steppers, plus Cartesian elements for Core kinematics
   block->direction_bits = dm;

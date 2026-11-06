@@ -43,6 +43,7 @@
 // Marlin timer_instance[] content (unrelated to timer selection)
 #define MF_TIMER_STEP       0  // Timer Index for Stepper
 #define MF_TIMER_TEMP       1  // Timer Index for Temperature
+#define MF_TIMER_E          2  // Timer Index for the continuous needle overlay
 #define MF_TIMER_PULSE      MF_TIMER_STEP
 
 #define TIMER_INDEX_(T) TIMER##T##_INDEX  // TIMER#_INDEX enums (timer_index_t) depend on TIM#_BASE defines.
@@ -74,6 +75,7 @@
 
 extern void Step_Handler();
 extern void Temp_Handler();
+extern void E_Handler();
 
 #ifndef HAL_STEP_TIMER_ISR
   #define HAL_STEP_TIMER_ISR() void Step_Handler()

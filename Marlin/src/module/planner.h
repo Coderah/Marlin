@@ -150,6 +150,8 @@ typedef struct {
 
       bool sync_position:1;
 
+      bool tdc_gated:1;         // XY may only run if the TDC gate was satisfied
+
       #if ENABLED(DIRECT_STEPPING)
         bool page:1;
       #endif
@@ -254,6 +256,7 @@ typedef struct PlannerBlock {
   volatile block_flags_t flag;              // Block flags
 
   bool is_sync_pos() const { return flag.sync_position; }
+  bool is_tdc_gated() const { return flag.tdc_gated; }
   bool is_sync_fan() const { return TERN0(LASER_SYNCHRONOUS_M106_M107, flag.sync_fans); }
   bool is_sync_pwr() const { return TERN0(LASER_POWER_SYNC, flag.sync_laser_pwr); }
   bool is_sync() const { return is_sync_pos() || is_sync_fan() || is_sync_pwr(); }

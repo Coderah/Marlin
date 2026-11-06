@@ -872,6 +872,15 @@ void GcodeSuite::process_parsed_command(bool no_ok/*=false*/) {
 
       case 400: M400(); break;                                    // M400: Finish all moves
 
+      case 4000: M4000(); break;                                  // M4000: Wait for the TDC needle-phase switch
+      case 4001: M4001(); break;                                  // M4001: Report the TDC needle-phase switch
+      case 4002: M4002(); break;                                  // M4002: Seek TDC by advancing E
+      case 4003: M4003(); break;                                  // M4003: Clear the TDC fault latch
+      case 4004: M4004(); break;                                  // M4004: Arm a TDC-gated move
+      case 4005: M4005(); break;                                  // M4005: Start the independent E overlay
+      case 4006: M4006(); break;                                  // M4006: Stop the independent E overlay
+      case 4007: M4007(); break;                                  // M4007: Report the independent E overlay
+
       #if HAS_BED_PROBE
         case 401: M401(); break;                                  // M401: Deploy probe
         case 402: M402(); break;                                  // M402: Stow probe
