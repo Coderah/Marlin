@@ -1907,13 +1907,29 @@ void Stepper::isr() {
     // from the main loop can miss a narrow switch pulse at higher handwheel
     // speeds even though M4001 sees the switch perfectly at standstill.
     extern volatile int32_t tdc_seek_start_steps, tdc_seek_min_steps;
+    extern volatile bool tdc_seek_triggered;
+    extern volatile uint8_t tdc_seek_release_count;
     extern volatile bool tdc_gate_active, tdc_gate_hit, tdc_gate_failed, tdc_fault_latched;
     if (tdc_seek_active) {
       const int32_t moved = ABS(Stepper::position(E_AXIS) - tdc_seek_start_steps);
-      if (moved >= tdc_seek_min_steps && READ(TDC_PIN) == (TDC_ENDSTOP_INVERTING ? LOW : HIGH)) {
-        tdc_seek_hit = true;
-        tdc_seek_active = false;
-        abort_current_block = true; // Stop the seek at the first TDC pulse
+      if (moved >= tdc_seek_min_steps) {
+        const bool tdc = READ(TDC_PIN) == (TDC_ENDSTOP_INVERTING ? LOW : HIGH);
+        if (tdc) {
+          // Entering the window: remember the trigger, but keep rotating. XY
+          // must not move until the take-up bar has finished the stitch.
+          tdc_seek_triggered = true;
+          tdc_seek_release_count = 0;
+        }
+        else if (tdc_seek_triggered) {
+          // Require the switch to stay open for a few samples so contact
+          // bounce at the edge cannot stop the seek early.
+          if (tdc_seek_release_count < 255) ++tdc_seek_release_count;
+          if (tdc_seek_release_count >= 8) {
+            tdc_seek_hit = true;
+            tdc_seek_active = false;
+            abort_current_block = true; // Stop just after the window closes
+          }
+        }
       }
     }
 

@@ -746,10 +746,11 @@ block_t* Planner::get_current_block() {
     #if PIN_EXISTS(TDC)
       // Continuous stitch gate: only release one XY block per TDC edge.
       extern volatile bool stitch_gate_active;
-      extern volatile uint16_t stitch_allow_xy;
+      extern volatile uint16_t stitch_allow_xy, stitch_xy_released;
       if (stitch_gate_active) {
         if (!stitch_allow_xy) return nullptr;
         --stitch_allow_xy;
+        ++stitch_xy_released;
       }
     #endif
 

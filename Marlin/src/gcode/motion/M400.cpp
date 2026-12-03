@@ -46,23 +46,33 @@ void GcodeSuite::M400() {
  *                           timeout halts the machine instead of letting the
  *                           next XY move run with the needle down.
  *   M4001                   Report TDC state: "TDC:<0|1> PIN:<0|1>".
- *   M4002 [E<max>] [F<feed>] [P<step>] [D<dir>] [S<ms>] [K<0|1>]
- *                           Advance E until TDC triggers, at most E units.
+ *   M4002 [E<max>] [M<min>] [F<feed>] [D<dir>] [S<ms>] [K<0|1>]
+ *                           Advance E through the TDC window, at most E units.
+ *                           The switch trigger is recorded, then the move ends
+ *                           only when the switch releases (falling edge), so a
+ *                           following XY move happens after the take-up bar has
+ *                           finished the stitch. M<min> ignores triggers until
+ *                           at least that much E has been commanded.
  *                           E defaults to 400, F to TDC_SEEK_FEED (mm/min),
- *                           P to TDC_SEEK_STEP, D to +1, S to 60000 ms.
+ *                           D to +1, S to 60000 ms.
  *                           A timeout reports TDC:0 by default (K0) so the
  *                           host can pause; K1 halts the firmware.
  *
  * Typical stitch sequence:
- *   M4002 E400 F1200      ; rotate the handwheel until the needle is at TDC
- *   M4000 S10000          ; safety wait (normally returns immediately)
- *   G1 X... Y... F...     ; move the hoop only while the needle is up
- *   G1 E360 F600          ; one stitch
+ *   M4002 E500 F1200      ; rotate through TDC and stop on the release edge
+ *   G1 X... Y... F...     ; move the hoop after the stitch take-up completes
+ *   M4002 E400 M100 F...  ; one stitch: pass the window, stop on release
  */
 
 #if PIN_EXISTS(TDC)
   volatile bool tdc_seek_active = false;
   volatile bool tdc_seek_hit = false;
+  // A seek now waits for the switch to leave the TDC window (falling edge),
+  // because that is when the take-up bar has finished the stitch and XY may
+  // safely move. tdc_seek_triggered records that the window was actually seen;
+  // tdc_seek_release_count debounces the release edge in the stepper ISR.
+  volatile bool tdc_seek_triggered = false;
+  volatile uint8_t tdc_seek_release_count = 0;
   volatile int32_t tdc_seek_start_steps = 0;
   volatile int32_t tdc_seek_min_steps = 0;
   // Latched when a seek fails. While set, all G0/G1 motion and further seeks
@@ -82,6 +92,7 @@ void GcodeSuite::M400() {
   // Independent E overlay for the continuous stitch mode. This timer owns the
   // E step pin; the main stepper only handles the gated XY blocks.
   volatile bool stitch_e_active = false;
+  volatile bool stitch_e_wait_edge = false;
   volatile bool stitch_e_done = false;
   volatile int32_t stitch_e_remaining = 0;
   volatile uint32_t stitch_e_rate = 0, stitch_e_target_rate = 0, stitch_e_accel = 0,
@@ -92,12 +103,33 @@ void GcodeSuite::M400() {
   // XY gate for continuous stitching. Each TDC edge releases exactly one queued
   // XY block; if no edge arrives, no XY block is released.
   volatile bool stitch_gate_active = false;
-  volatile uint16_t stitch_allow_xy = 0, stitch_stitches = 0, stitch_xy_done = 0;
+  volatile uint16_t stitch_allow_xy = 0, stitch_stitches = 0, stitch_xy_done = 0,
+                    stitch_xy_released = 0, stitch_edges = 0;
   volatile bool stitch_last_tdc = false;
-  volatile uint32_t stitch_rev_ms = 1000, stitch_last_edge_ms = 0;
+  // Delayed release of the XY gate on the TDC falling edge. Requires the switch
+  // to stay open for a few ms so a bounce cannot release XY early.
+  volatile bool stitch_release_pending = false;
+  volatile uint32_t stitch_release_ms = 0;
+  volatile uint32_t stitch_rev_ms = 1000, stitch_last_edge_ms = 0,
+                    stitch_last_grant_ms = 0;
 
   void E_Handler() {
     if (!stitch_e_active || !timer_instance[MF_TIMER_E]) return;
+
+    // Stop immediately on a latched fault; do not wait for the main loop.
+    if (tdc_fault_latched) {
+      stitch_e_active = false;
+      stitch_e_wait_edge = false;
+      timer_instance[MF_TIMER_E]->pause();
+      return;
+    }
+
+    if (!stitch_e_wait_edge && stitch_e_remaining <= 0) {
+      stitch_e_active = false;
+      stitch_e_done = true;
+      timer_instance[MF_TIMER_E]->pause();
+      return;
+    }
 
     // The main stepper rewrites every DIR pin when an XY block starts. Keep the
     // overlay's E direction asserted here so an XY move cannot reverse it.
@@ -107,21 +139,32 @@ void GcodeSuite::M400() {
     WRITE(E0_STEP_PIN, LOW);
     ++stitch_e_steps_done;
 
-    if (stitch_e_remaining <= 0) {
-      stitch_e_active = false;
-      stitch_e_done = true;
-      timer_instance[MF_TIMER_E]->pause();
-      return;
-    }
-    --stitch_e_remaining;
-
     uint32_t interval = 1000000UL / stitch_e_rate;
     const uint32_t delta = stitch_e_accel * interval / 1000000UL;
-    if (stitch_e_remaining <= stitch_e_decel_steps) {
-      stitch_e_rate = stitch_e_rate > delta + 500 ? stitch_e_rate - delta : 500;
+
+    if (stitch_e_wait_edge) {
+      // Lead-in: keep rotating until the first TDC edge is seen. This partial
+      // revolution is not counted against the requested stitch count.
+      if (stitch_e_rate < stitch_e_target_rate)
+        stitch_e_rate = _MIN(stitch_e_target_rate, stitch_e_rate + delta);
     }
-    else if (stitch_e_rate < stitch_e_target_rate) {
-      stitch_e_rate = _MIN(stitch_e_target_rate, stitch_e_rate + delta);
+    else {
+      // Count this step as the last one and stop now, so the overlay pulses
+      // exactly S revolutions rather than one step past the end.
+      --stitch_e_remaining;
+      if (stitch_e_remaining <= 0) {
+        stitch_e_active = false;
+        stitch_e_done = true;
+        timer_instance[MF_TIMER_E]->pause();
+        return;
+      }
+
+      if (stitch_e_remaining <= stitch_e_decel_steps) {
+        stitch_e_rate = stitch_e_rate > delta + 500 ? stitch_e_rate - delta : 500;
+      }
+      else if (stitch_e_rate < stitch_e_target_rate) {
+        stitch_e_rate = _MIN(stitch_e_target_rate, stitch_e_rate + delta);
+      }
     }
     interval = 1000000UL / stitch_e_rate;
 
@@ -132,6 +175,25 @@ void GcodeSuite::M400() {
 
   static inline bool tdc_triggered() {
     return READ(TDC_PIN) == (TDC_ENDSTOP_INVERTING ? LOW : HIGH);
+  }
+
+  // Start the E overlay only after the first gated move is queued and the
+  // needle is in the TDC window. Starting it earlier can put the first move a
+  // full revolution out of phase.
+  void stitch_overlay_start() {
+    if (stitch_e_active || tdc_fault_latched) return;
+    HAL_timer_start(MF_TIMER_E, 1000);
+    stitch_e_active = true;
+    const uint32_t interval = 1000000UL / stitch_e_rate;
+    timer_instance[MF_TIMER_E]->setOverflow(interval, TICK_FORMAT);
+    timer_instance[MF_TIMER_E]->resume();
+    timer_instance[MF_TIMER_E]->refresh();
+  }
+
+  void stitch_overlay_stop() {
+    stitch_e_active = false;
+    stitch_e_wait_edge = false;
+    if (timer_instance[MF_TIMER_E]) timer_instance[MF_TIMER_E]->pause();
   }
 #endif
 
@@ -174,7 +236,7 @@ void GcodeSuite::M4001() {
 }
 
 /**
- * M4002: Seek TDC with one continuous E move, stopped by the stepper ISR
+ * M4002: Seek through TDC and stop on the release (falling) edge
  */
 void GcodeSuite::M4002() {
   #if PIN_EXISTS(TDC)
@@ -198,11 +260,6 @@ void GcodeSuite::M4002() {
     // the job, clear the clutch/thread, and resume. Use K1 for a hard halt.
     const bool kill_on_timeout = parser.boolval('K', false);
 
-    if (min_e <= 0.0f && tdc_triggered()) {
-      SERIAL_ECHOLNPGM("TDC:1");
-      return;
-    }
-
     const float start_e = motion.position.e;
 
     // G91 sets the per-axis E mode, which overrides motion.relative_mode.
@@ -219,18 +276,20 @@ void GcodeSuite::M4002() {
     );
 
     tdc_seek_hit = false;
+    tdc_seek_triggered = false;
+    tdc_seek_release_count = 0;
     tdc_seek_start_steps = stepper.position(E_AXIS);
     tdc_seek_min_steps = lroundf(min_e / planner.mm_per_step[E_AXIS]);
     tdc_seek_active = true;
     const millis_t start = millis();
     process_subcommands_now(cmd);
 
-    // The stepper ISR samples the switch on every step pulse and aborts the
-    // block as soon as TDC triggers. This is one continuous move, not a
-    // move-wait-move loop, so it runs at the requested feed rate.
+    // The stepper ISR samples the switch on every step pulse, records the TDC
+    // trigger, then stops the block only when the switch releases again. This
+    // parks the needle just past the take-up window, which is the safe moment
+    // for the following XY move.
     while (planner.busy()) {
       if (tdc_seek_hit) break;
-      if (min_e <= 0.0f && tdc_triggered()) break;
       if (ELAPSED(millis(), start, timeout)) {
         // Drop the whole planner queue: a failed seek means the stitch cannot
         // complete, so nothing queued behind it should run.
@@ -240,12 +299,13 @@ void GcodeSuite::M4002() {
       marlin.idle();
     }
 
-    if (!tdc_seek_hit && min_e <= 0.0f && tdc_triggered()) stepper.quick_stop();
     while (planner.busy()) marlin.idle();
     tdc_seek_active = false;
 
-    const bool found = tdc_seek_hit || (min_e <= 0.0f && tdc_triggered());
+    const bool found = tdc_seek_hit;
     tdc_seek_hit = false;
+    tdc_seek_triggered = false;
+    tdc_seek_release_count = 0;
 
     // Aborting a block leaves the logical E position at the block target.
     // Resync it to the actual stepper position so a short seek does not create
@@ -326,20 +386,25 @@ void GcodeSuite::M4004() {
  */
 void GcodeSuite::M4005() {
   #if PIN_EXISTS(TDC)
+    if (tdc_fault_latched) {
+      SERIAL_ECHOLNPGM("TDC_FAULT:1");
+      return;
+    }
     if (stitch_e_active) {
       SERIAL_ECHOLNPGM("STITCH:BUSY");
       return;
     }
 
     const float units = _MAX(0.1f, parser.floatval('E', 250.0f));
-    const int16_t count = _MAX(1, parser.intval('S', 1));
+    const int32_t count = _MAX(1L, parser.longval('S', 1));
     const float feed = _MAX(1.0f, parser.floatval('F', TDC_SEEK_FEED));
     const float steps_per_mm = 1.0f / planner.mm_per_step[E_AXIS];
-    const uint32_t total_steps = (uint32_t)(units * count * steps_per_mm + 0.5f);
+    const float total_steps_f = units * count * steps_per_mm;
+    const uint32_t total_steps = (uint32_t)(total_steps_f + 0.5f);
     const uint32_t target = (uint32_t)((feed / 60.0f) * steps_per_mm + 0.5f);
     const uint32_t accel = (uint32_t)(planner.settings.max_acceleration_mm_per_s2[E_AXIS] * steps_per_mm);
 
-    if (!total_steps || !target || !accel) {
+    if (count > 32767 || total_steps_f > 2000000000.0f || !total_steps || !target || !accel) {
       SERIAL_ERROR_MSG("STITCH: bad parameters");
       return;
     }
@@ -348,8 +413,6 @@ void GcodeSuite::M4005() {
     E0_ENABLE_WRITE(E_ENABLE_ON);           // make sure the E driver is actually on
     E0_DIR_WRITE(true);                     // forward stitch direction
     safe_delay(10);
-
-    HAL_timer_start(MF_TIMER_E, 1000);
 
     stitch_e_total_units = units * count;
     stitch_e_remaining = total_steps;
@@ -361,24 +424,26 @@ void GcodeSuite::M4005() {
     stitch_e_done = false;
     stitch_e_reported = false;
     stitch_e_steps_done = 0;
-    stitch_e_active = true;
+    stitch_e_active = false;
 
     stitch_stitches = count;
     stitch_xy_done = 0;
+    stitch_xy_released = 0;
+    stitch_edges = 0;
     stitch_allow_xy = 0;
+    stitch_last_grant_ms = 0;
     stitch_last_tdc = tdc_triggered();
-    if (stitch_last_tdc) {
-      stitch_allow_xy = 1;
-      stitch_xy_done = 1;
-    }
+    stitch_release_pending = false;
+    stitch_release_ms = 0;
     stitch_rev_ms = (uint32_t)(units * steps_per_mm * 1000.0f / target);
     stitch_last_edge_ms = millis();
     stitch_gate_active = true;
 
-    const uint32_t interval = 1000000UL / stitch_e_rate;
-    timer_instance[MF_TIMER_E]->setOverflow(interval, TICK_FORMAT);
-    timer_instance[MF_TIMER_E]->resume();
-    timer_instance[MF_TIMER_E]->refresh();
+    // Start E now. XY is released only when the switch leaves the TDC window
+    // (falling edge), so the first gated move waits for that release even if
+    // the switch is already inside the window at M4005 time.
+    stitch_e_wait_edge = true;
+    stitch_overlay_start();
 
     SERIAL_ECHOPGM("STITCH:START ");
     SERIAL_ECHO(total_steps);
@@ -394,10 +459,21 @@ void GcodeSuite::M4005() {
  */
 void GcodeSuite::M4006() {
   #if PIN_EXISTS(TDC)
-    stitch_e_active = false;
+    // If the host stops the overlay while gated moves are still outstanding,
+    // drop them and latch instead of letting them run with the needle stopped.
+    const bool incomplete = stitch_gate_active && stitch_xy_released < stitch_stitches;
+    stitch_overlay_stop();
     stitch_gate_active = false;
     stitch_allow_xy = 0;
-    if (timer_instance[MF_TIMER_E]) timer_instance[MF_TIMER_E]->pause();
+    stitch_release_pending = false;
+    stitch_release_ms = 0;
+    if (incomplete) {
+      planner.quick_stop();
+      stepper.quick_stop();
+      extern volatile bool tdc_gate_failed, tdc_fault_latched;
+      tdc_gate_failed = true;
+      tdc_fault_latched = true;
+    }
     SERIAL_ECHOLNPGM("STITCH:STOPPED");
   #else
     SERIAL_ERROR_MSG("TDC_PIN not configured");
@@ -424,7 +500,11 @@ void GcodeSuite::M4007() {
     SERIAL_ECHOPGM(" xy=");
     SERIAL_ECHO(stitch_xy_done);
     SERIAL_ECHOPGM("/");
-    SERIAL_ECHOLN(stitch_stitches);
+    SERIAL_ECHO(stitch_stitches);
+    SERIAL_ECHOPGM(" released=");
+    SERIAL_ECHO(stitch_xy_released);
+    SERIAL_ECHOPGM(" edges=");
+    SERIAL_ECHOLN(stitch_edges);
   #else
     SERIAL_ERROR_MSG("TDC_PIN not configured");
   #endif
@@ -445,10 +525,11 @@ void GcodeSuite::M4003() {
       tdc_gate_failed = false;
       tdc_gate_pending = false;
       tdc_gate_reported = false;
-      stitch_e_active = false;
+      stitch_overlay_stop();
       stitch_gate_active = false;
       stitch_allow_xy = 0;
-      if (timer_instance[MF_TIMER_E]) timer_instance[MF_TIMER_E]->pause();
+      stitch_release_pending = false;
+      stitch_release_ms = 0;
     }
     SERIAL_ECHOPGM("TDC_FAULT:");
     SERIAL_ECHOLN(tdc_fault_latched ? 1 : 0);

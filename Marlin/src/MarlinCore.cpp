@@ -810,34 +810,78 @@ void Marlin::idle(const bool no_stepper_sleep/*=false*/) {
   #endif
 
   #if PIN_EXISTS(TDC)
-    // Continuous-mode safety: the ISR refused a TDC-gated move because the
-    // switch was not seen. Report it once and drop the remaining queue.
-    extern volatile bool tdc_gate_failed;
+    // Continuous-mode safety: the gate failed or E finished with moves still
+    // queued. Stop the current move, drop the queue and latch so no later XY
+    // move can run while the needle is down.
+    extern volatile bool tdc_gate_failed, tdc_fault_latched;
     extern bool tdc_gate_reported;
+    extern volatile bool stitch_gate_active;
+    extern volatile uint16_t stitch_allow_xy;
+    extern void stitch_overlay_stop();
     if (tdc_gate_failed && !tdc_gate_reported) {
       tdc_gate_reported = true;
+      tdc_fault_latched = true;
+      stitch_gate_active = false;
+      stitch_allow_xy = 0;
+      stitch_overlay_stop();
       SERIAL_ECHOLNPGM("TDC:0");
       SERIAL_ECHOLNPGM("TDC_FAULT:1");
       planner.quick_stop();
+      stepper.quick_stop();
     }
 
-    // Continuous stitch gate: one XY block per TDC edge.
-    extern volatile bool stitch_gate_active, stitch_last_tdc, stitch_e_active;
-    extern volatile uint16_t stitch_allow_xy, stitch_stitches, stitch_xy_done;
-    extern volatile uint32_t stitch_rev_ms, stitch_last_edge_ms;
+    // Continuous stitch gate: one XY block per TDC release (falling edge), not
+    // per trigger. The falling edge is when the take-up bar has finished the
+    // stitch and the hoop can move without pulling/breaking the thread.
+    extern volatile bool stitch_gate_active, stitch_last_tdc, stitch_e_active,
+                         stitch_e_wait_edge, stitch_release_pending;
+    extern volatile uint16_t stitch_allow_xy, stitch_stitches, stitch_xy_done,
+                              stitch_xy_released, stitch_edges;
+    extern volatile uint32_t stitch_rev_ms, stitch_last_edge_ms,
+                              stitch_last_grant_ms, stitch_release_ms;
+
     if (stitch_gate_active) {
       const bool tdc = READ(TDC_PIN) == (TDC_ENDSTOP_INVERTING ? LOW : HIGH);
-      if (tdc && !stitch_last_tdc && stitch_xy_done < stitch_stitches) {
-        ++stitch_allow_xy;
-        ++stitch_xy_done;
-        stitch_last_edge_ms = millis();
-        stepper.wake_up();
+      const uint32_t now = millis();
+
+      if (!tdc && stitch_last_tdc) {
+        // Entering the non-TDC region after the take-up window.
+        stitch_release_pending = true;
+        stitch_release_ms = now;
       }
+      if (tdc) stitch_release_pending = false;
       stitch_last_tdc = tdc;
+
+      const uint32_t min_edge_ms = _MAX(50UL, stitch_rev_ms / 4);
+      // Hold the gate for a few ms of continuous "open" so switch bounce on the
+      // release edge cannot grant XY early.
+      if (!tdc && stitch_release_pending && now - stitch_release_ms >= 8UL) {
+        stitch_release_pending = false;
+        if (!stitch_last_grant_ms || now - stitch_last_grant_ms >= min_edge_ms) {
+          stitch_last_grant_ms = now;
+          stitch_last_edge_ms = now;
+          if (stitch_edges < 0xFFFF) ++stitch_edges;
+
+          if (stitch_e_wait_edge) {
+            // Anchor the stitch count on the first confirmed release.
+            if (planner.nonbusy_movesplanned()) {
+              stitch_e_wait_edge = false;
+              stitch_allow_xy = 1;
+              ++stitch_xy_done;
+              stepper.wake_up();
+            }
+          }
+          else if (stitch_xy_done < stitch_stitches && !stitch_allow_xy && planner.nonbusy_movesplanned()) {
+            stitch_allow_xy = 1;
+            ++stitch_xy_done;
+            stepper.wake_up();
+          }
+        }
+      }
 
       if (stitch_xy_done < stitch_stitches && millis() - stitch_last_edge_ms > stitch_rev_ms * 2 + 500) {
         stitch_gate_active = false;
-        stitch_e_active = false;
+        stitch_overlay_stop();
         extern volatile bool tdc_gate_failed;
         tdc_gate_failed = true;
       }
@@ -846,15 +890,43 @@ void Marlin::idle(const bool no_stepper_sleep/*=false*/) {
     // Independent E overlay finished. Report it once and sync the logical E.
     extern volatile bool stitch_e_done;
     extern bool stitch_e_reported;
-    extern volatile float stitch_e_total_units;
+    extern volatile uint32_t stitch_e_steps_done;
     if (stitch_e_done && !stitch_e_reported) {
       stitch_e_reported = true;
-      stitch_gate_active = false;
+      const uint16_t extra = stitch_edges > stitch_stitches
+        ? uint16_t(stitch_edges - stitch_stitches) : 0;
+      // One stray edge can come from a single TDC glitch/slip over a long
+      // segment. Warn for that, but fault on a real multi-stitch overrun or any
+      // under-release.
+      const uint16_t extraTolerance = _MAX(1, stitch_stitches / 100);
+      const bool extraFault = extra > extraTolerance;
+      if (stitch_xy_released < stitch_stitches || extraFault) {
+        // Either E finished before every gated XY block was released, or E ran
+        // extra revolutions after the gate had already released every move.
+        // Both mean the open-loop E/units calibration or the TDC edge count is
+        // wrong; stop and latch instead of silently stitching in place.
+        stitch_allow_xy = 0;
+        stitch_gate_active = false;
+        stitch_overlay_stop();
+        planner.quick_stop();
+        stepper.quick_stop();
+        extern volatile bool tdc_gate_failed, tdc_fault_latched;
+        tdc_gate_failed = true;
+        tdc_fault_latched = true;
+      }
+      else {
+        stitch_gate_active = false;
+      }
       SERIAL_ECHOPGM("STITCH:DONE E:");
-      SERIAL_ECHO(stitch_xy_done);
+      SERIAL_ECHO(stitch_xy_released);
       SERIAL_ECHOPGM("/");
-      SERIAL_ECHOLN(stitch_stitches);
-      motion.set_and_sync_e(motion.position.e + stitch_e_total_units);
+      SERIAL_ECHO(stitch_stitches);
+      if (extra) {
+        SERIAL_ECHOPGM(extraFault ? " EXTRA:" : " WARN_EXTRA:");
+        SERIAL_ECHO(extra);
+      }
+      SERIAL_EOL();
+      motion.set_and_sync_e(motion.position.e + stitch_e_steps_done * planner.mm_per_step[E_AXIS]);
     }
   #endif
 
